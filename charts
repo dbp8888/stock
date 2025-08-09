@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChartLab – Standalone</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, sans-serif; }
+    .wrap { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+    .card { border: 1px solid rgba(127,127,127,.25); border-radius: 16px; padding: 16px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; }
+    .grow { flex: 1 1 600px; }
+    .side { flex: 1 1 300px; }
+    input, button, select { font: inherit; padding: 8px 12px; border-radius: 12px; border: 1px solid rgba(127,127,127,.25); background: transparent; }
+    button { cursor: pointer; }
+    .legend { font-size: 12px; opacity: .8; display: flex; gap: 8px; flex-wrap: wrap; }
+    .muted { opacity: .7; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 8px; }
+    .hint { font-size: 12px; opacity: .7; }
+  </style>
+  <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <h1>ChartLab – Standalone (no build/server)</h1>
+    <p class="hint">Type a symbol (e.g., <b>AAPL</b>, <b>SPY</b> or TSX like <b>SHOP.TO</b>) and press <b>Load</b>. PerfChart accepts comma-separated lists.</p>
+
+    <div class="row">
+      <div class="grow card">
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
+          <input id="symbol" value="AAPL" />
+          <button id="loadBtn">Load</button>
+          <span id="ohlcInfo" class="muted"></span>
+        </div>
+        <div id="ohlc" style="height:420px;"></div>
+      </div>
+      <div class="side card">
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
+          <input id="perfSymbols" value="AAPL,MSFT,NVDA,SPY" style="flex:1;" />
+          <button id="perfBtn">Compare</button>
+        </div>
+        <div style="display:flex; gap:8px; margin-bottom:8px;">
+          <button class="rng" data-days="63">3M</button>
+          <button class="rng" data-days="126">6M</button>
+          <button class="rng" data-days="252">1Y</button>
+          <button class="rng" data-days="504">2Y</button>
+        </div>
+        <div id="perf" style="height:260px;"></div>
+        <div class="hint" style="margin-top:8px;">Relative % since start. Data via Stooq (no key). If a ticker fails, try adding market suffix (e.g., <b>.TO</b>, <b>.US</b>).</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const { createChart, ColorType, CrosshairMode } = window.LightweightCharts;
+const fmt2 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+
+function mapToStooq(symbol) {
+  const s = symbol.trim().toLowerCase();
+  if (s.endsWith(".us") || s.endsWith(".to")) return s;
+  if (/[.:]/.test(s)) return s;
+  return s + ".us"; // default to US
+}
+
+async function getBars(symbol, rangeDays=600) {
+  const sto = mapToStooq(symbol);
+  try {
+    const url = `https://stooq.com/q/d/l/?s=${sto}&i=d`;
+    const r = await fetch(url, { cache: "no-store" });
+    const text = await r.text();
+    const rows = text.trim().split(/\n+/);
+    if (!rows.length || !/^date/i.test(rows[0])) throw new Error("no header");
+    const out = rows.slice(1).map(line => {
+      const [date, open, high, low, close, volume] = line.split(",");
+      return {
+        time: Math.floor(new Date(date).getTime()/1000),
+        open: +open, high:+high, low:+low, close:+close, volume:+(volume||0)
+      };
+    }).filter(b => isFinite(b.close)).sort((a,b)=>a.time-b.time).slice(-rangeDays);
+    return out;
+  } catch (e) {
+    console.warn("Stooq fetch failed", e);
+    return [];
+  }
+}
+
+function SMA(bars, period) {
+  const out = [];
+  let sum = 0;
+  for (let i=0;i<bars.length;i++) {
+    sum += bars[i].close;
+    if (i >= period) sum -= bars[i-period].close;
+    if (i >= period-1) out.push({ time: bars[i].time, value: sum/period });
+  }
+  return out;
+}
+function EMA(bars, period) {
+  const out = [];
+  const k = 2/(period+1);
+  let ema = bars[0]?.close ?? 0;
+  for (let i=0;i<bars.length;i++) {
+    ema = bars[i].close * k + ema * (1-k);
+    if (i >= period-1) out.push({ time: bars[i].time, value: ema });
+  }
+  return out;
+}
+function VWAP(bars) {
+  const out = [];
+  let cumPV=0, cumV=0;
+  for (let i=0;i<bars.length;i++) {
+    const t = (bars[i].high + bars[i].low + bars[i].close)/3;
+    const v = bars[i].volume || 1;
+    cumPV += t*v; cumV += v;
+    out.push({ time: bars[i].time, value: cumPV / Math.max(1, cumV) });
+  }
+  return out;
+}
+function toPerf(bars) {
+  if (!bars.length) return [];
+  const base = bars[0].close;
+  return bars.map(b => ({ time:b.time, value: ((b.close/base)-1)*100 }));
+}
+
+// --- OHLC chart setup ---
+const ohlcWrap = document.getElementById("ohlc");
+const ohlcChart = createChart(ohlcWrap, {
+  autoSize: true,
+  layout: { background: { type: ColorType.Solid, color: getComputedStyle(document.body).backgroundColor || "#fff" } },
+  grid: { horzLines: { color: "rgba(127,127,127,.2)" }, vertLines: { color: "rgba(127,127,127,.2)" } },
+  crosshair: { mode: CrosshairMode.Normal },
+  rightPriceScale: { borderVisible: false },
+  timeScale: { borderVisible: false },
+});
+const candle = ohlcChart.addCandlestickSeries({ upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350" });
+const vol = ohlcChart.addHistogramSeries({ priceScaleId: "left", priceFormat: { type: "volume" }, color: "#888", base: 0 });
+const sma20 = ohlcChart.addLineSeries({ lineWidth: 2 });
+const ema50 = ohlcChart.addLineSeries({ lineWidth: 2 });
+const vwap = ohlcChart.addLineSeries({ lineWidth: 2 });
+
+async function loadSymbol(sym) {
+  document.getElementById("ohlcInfo").textContent = "Loading…";
+  const bars = await getBars(sym, 600);
+  candle.setData(bars);
+  vol.setData(bars.map(b => ({ time: b.time, value: b.volume||0 })));
+  sma20.setData(SMA(bars, 20));
+  ema50.setData(EMA(bars, 50));
+  vwap.setData(VWAP(bars));
+  if (bars.length) {
+    const last = bars[bars.length-1];
+    document.getElementById("ohlcInfo").textContent =
+      `O ${fmt2.format(last.open)} · H ${fmt2.format(last.high)} · L ${fmt2.format(last.low)} · C ${fmt2.format(last.close)}`;
+    ohlcChart.timeScale().fitContent();
+  } else {
+    document.getElementById("ohlcInfo").textContent = "No data";
+  }
+}
+
+// --- Perf chart ---
+const perfWrap = document.getElementById("perf");
+const perfChart = createChart(perfWrap, {
+  autoSize: true,
+  layout: { background: { type: ColorType.Solid, color: getComputedStyle(document.body).backgroundColor || "#fff" } },
+  grid: { horzLines: { color: "rgba(127,127,127,.2)" }, vertLines: { color: "rgba(127,127,127,.2)" } },
+  crosshair: { mode: CrosshairMode.Magnet },
+  rightPriceScale: { borderVisible: false },
+  timeScale: { borderVisible: false },
+});
+let perfSeries = [];
+
+async function loadPerf(symbols, days) {
+  // remove previous series
+  perfSeries.forEach(s => perfChart.removeSeries(s));
+  perfSeries = [];
+  for (const s of symbols) {
+    const bars = await getBars(s, days);
+    const perf = toPerf(bars.slice(-days));
+    const line = perfChart.addLineSeries({ lineWidth: 2 });
+    line.setData(perf);
+    perfSeries.push(line);
+  }
+  perfChart.timeScale().fitContent();
+}
+
+// Wire up UI
+document.getElementById("loadBtn").onclick = () => loadSymbol(document.getElementById("symbol").value);
+document.getElementById("perfBtn").onclick = () => {
+  const list = document.getElementById("perfSymbols").value.split(",").map(s => s.trim()).filter(Boolean).slice(0, 12);
+  loadPerf(list, currentDays);
+};
+let currentDays = 252;
+document.querySelectorAll(".rng").forEach(btn => {
+  btn.onclick = () => {
+    currentDays = Number(btn.dataset.days);
+    const list = document.getElementById("perfSymbols").value.split(",").map(s => s.trim()).filter(Boolean).slice(0, 12);
+    loadPerf(list, currentDays);
+  };
+});
+
+// initial
+loadSymbol("AAPL");
+loadPerf(["AAPL","MSFT","NVDA","SPY"], currentDays);
+</script>
+</body>
+</html>
